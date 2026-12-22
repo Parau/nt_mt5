@@ -32,6 +32,7 @@ from nautilus_mt5.client.errors import MT5HistoricalDataError
 from nautilus_mt5.data_types import MT5Symbol
 from nautilus_mt5.client.tick_poll import is_quote_tick_subscription
 from nautilus_mt5.common import Subscription
+from nautilus_mt5.feed.converter import wire_tick_to_quote_tick
 from nautilus_mt5.feed.converter import wire_tick_to_trade_tick
 from nautilus_mt5.feed.messages import WireTick
 from nautilus_mt5.parsing.data import what_to_show
@@ -58,6 +59,7 @@ _REQUIRED_TRADE_FIELDS = frozenset(
         "flags",
     },
 )
+_REQUIRED_QUOTE_FIELDS = _REQUIRED_TRADE_FIELDS
 
 
 def _resolve_mt5_constant(mt5: Any, name: str) -> Any:
@@ -481,7 +483,8 @@ class MetaTrader5ClientMarketDataMixin:
         QuoteTick requests (``BID_ASK``) use ``COPY_TICKS_INFO`` and live-equivalent
         ``route_wire_tick_to_nautilus`` so residual Bid/Ask on trade rows do not
         invent quotes. Legacy TradeTick requests keep ``COPY_TICKS_ALL``; bounded
-        A05 trades use ``get_historical_trade_ticks_range`` instead.
+        A05 trades use ``get_historical_trade_ticks_range`` instead. Bounded
+        QuoteTick requests use ``get_historical_quote_ticks_range``.
 
         Historical ticks carry ``ts_init == ts_event``: the DataEngine bounds and
         orders request responses by ``ts_init``, so the fetch clock must not be used.
@@ -805,6 +808,151 @@ class MetaTrader5ClientMarketDataMixin:
 
             if trade is not None:
                 ticks.append(trade)
+
+        ticks = [
+            tick
+            for tick in ticks
+            if start_ns <= tick.ts_event <= end_ns
+        ]
+        ticks.sort(key=lambda tick: tick.ts_event)
+        return ticks
+
+    async def get_historical_quote_ticks_range(
+        self,
+        *,
+        symbol: MT5Symbol,
+        instrument: Instrument,
+        start_date_time: datetime | pd.Timestamp,
+        end_date_time: datetime | pd.Timestamp,
+    ) -> list[QuoteTick]:
+        """
+        Return QuoteTicks for one bounded logical interval.
+
+        Uses ``copy_ticks_range`` + ``COPY_TICKS_INFO``, exact local ndarray
+        materialization, live-equivalent routing/conversion, and inclusive
+        ``ts_event`` filtering. Empty local ndarray is success ``[]``; ``None``
+        and materialization/structural failures raise ``MT5HistoricalDataError``.
+        ``time_msc`` is required; second-resolution ``time`` is not a fallback.
+
+        Each QuoteTick carries ``ts_init == ts_event`` (replay timeline).
+        """
+        start_ts = _historical_utc_timestamp(start_date_time)
+        end_ts = _historical_utc_timestamp(end_date_time)
+        start_ns = int(start_ts.value)
+        end_ns = int(end_ts.value)
+        if start_ns > end_ns:
+            raise MT5HistoricalDataError("historical start was after end")
+
+        fetch_start_seconds = start_ns // _NS_PER_SECOND
+        fetch_end_seconds = (end_ns + _NS_PER_SECOND - 1) // _NS_PER_SECOND
+        if fetch_end_seconds <= fetch_start_seconds:
+            fetch_end_seconds = fetch_start_seconds + 1
+
+        mt5 = self._mt5_client["mt5"]
+        flags = _resolve_mt5_constant(mt5, "COPY_TICKS_INFO")
+
+        try:
+            raw = await asyncio.to_thread(
+                mt5.copy_ticks_range,
+                symbol.symbol,
+                fetch_start_seconds,
+                fetch_end_seconds,
+                flags,
+            )
+        except Exception as exc:
+            raise MT5HistoricalDataError(
+                f"copy_ticks_range failed for {symbol.symbol}",
+            ) from exc
+
+        if raw is None:
+            diagnostics = _best_effort_mt5_last_error(mt5)
+            raise MT5HistoricalDataError(
+                f"copy_ticks_range returned None for {symbol.symbol}; "
+                f"last_error={diagnostics!r}",
+            )
+
+        # Exact local production identity — remote ndarray netrefs are failures.
+        if type(raw) is not np.ndarray:
+            raise MT5HistoricalDataError(
+                "copy_ticks_range result is not an exact local numpy.ndarray",
+            )
+        if raw.dtype.names is None:
+            raise MT5HistoricalDataError(
+                "copy_ticks_range returned an unstructured numpy.ndarray",
+            )
+
+        names = frozenset(raw.dtype.names)
+        missing = _REQUIRED_QUOTE_FIELDS - names
+        if missing:
+            raise MT5HistoricalDataError(
+                f"copy_ticks_range missing required fields: {sorted(missing)}",
+            )
+
+        if len(raw) == 0:
+            return []
+
+        ticks: list[QuoteTick] = []
+
+        for index, row in enumerate(raw):
+            try:
+                time_msc = operator.index(row["time_msc"])
+                volume = operator.index(row["volume"])
+                flags_i = operator.index(row["flags"])
+                bid = float(row["bid"])
+                ask = float(row["ask"])
+                last = float(row["last"])
+                volume_real = float(row["volume_real"])
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                raise MT5HistoricalDataError(
+                    f"Malformed MT5 historical quote row at index={index}",
+                ) from exc
+
+            if time_msc <= 0:
+                raise MT5HistoricalDataError(
+                    f"Invalid time_msc at index={index}: {time_msc}",
+                )
+            if volume < 0 or flags_i < 0:
+                raise MT5HistoricalDataError(
+                    f"Invalid volume/flags at index={index}",
+                )
+            if (
+                not math.isfinite(bid)
+                or not math.isfinite(ask)
+                or not math.isfinite(last)
+                or not math.isfinite(volume_real)
+                or volume_real < 0
+            ):
+                raise MT5HistoricalDataError(
+                    f"Non-finite/invalid MT5 quote row at index={index}",
+                )
+
+            wire = WireTick(
+                time_msc=time_msc,
+                bid=bid,
+                ask=ask,
+                last=last,
+                volume=volume,
+                volume_real=volume_real,
+                flags=flags_i,
+            )
+
+            try:
+                decision = route_wire_tick(instrument, wire)
+                if not decision.emit_quote:
+                    continue
+
+                quote = wire_tick_to_quote_tick(
+                    instrument,
+                    wire,
+                    time_msc * 1_000_000,
+                )
+            except Exception as exc:
+                raise MT5HistoricalDataError(
+                    f"Failed routing/converting MT5 historical quote row at index={index}",
+                ) from exc
+
+            if quote is not None:
+                ticks.append(quote)
 
         ticks = [
             tick

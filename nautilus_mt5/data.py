@@ -658,9 +658,43 @@ class MetaTrader5DataClient(LiveMarketDataClient):
         correlation_id = request.correlation_id
         start = request.start
         end = request.end
-        if not (instrument := self._cache.instrument(instrument_id)):
+        # Decide bounded vs legacy before `_handle_ticks_request` rewrites limit 0.
+        bounded = start is not None and end is not None and limit == 0
+
+        instrument = self._cache.instrument(instrument_id)
+        if instrument is None:
+            if bounded:
+                raise MT5HistoricalDataError(
+                    f"Instrument not in cache: {instrument_id}",
+                )
             self._log.error(
                 f"Cannot request QuoteTicks for {instrument_id}, Instrument not found.",
+            )
+            return
+
+        if bounded:
+            try:
+                symbol = MT5Symbol(**instrument.info["symbol"])
+            except Exception as exc:
+                raise MT5HistoricalDataError(
+                    f"Invalid MT5 symbol metadata for {instrument_id}",
+                ) from exc
+
+            await self._client.wait_until_ready()
+            ticks = await self._client.get_historical_quote_ticks_range(
+                symbol=symbol,
+                instrument=instrument,
+                start_date_time=start,
+                end_date_time=end,
+            )
+            # Empty bounded interval is a formal success (DataResponse([])).
+            self._handle_quote_ticks(
+                instrument_id,
+                ticks,
+                request.id,
+                request.start,
+                request.end,
+                request.params,
             )
             return
 

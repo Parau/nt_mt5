@@ -152,10 +152,12 @@ This file records only local decisions needed to implement `nt_mt5` consistently
 - Homologation runners: `run_closed_market.py` (Tickmill) and `run_xp_closed_market.py` (XP). **MT5 login must be switched manually** between brokers — the RPyC bridge binds to whichever terminal session is open.
 
 ### 21. Historical quote ticks — MT5-native path (D21, 2026-06-28)
-- On-demand historical `QuoteTick` requests (`_request_quote_ticks`) must use MT5-native **`copy_ticks_from`** via `MetaTrader5Client.get_historical_ticks`.
+- On-demand historical `QuoteTick` requests (`_request_quote_ticks`) use MT5-native tick copy APIs. Requests without both `start` and `end`, or with `limit > 0`, stay on the legacy path: `MetaTrader5Client.get_historical_ticks` → **`copy_ticks_from`**.
+- Bounded `RequestQuoteTicks(start, end, limit=0)` uses dedicated `get_historical_quote_ticks_range` → `copy_ticks_range` + `COPY_TICKS_INFO`. The gate runs in `_request_quote_ticks` before `_handle_ticks_request` rewrites `limit=0` to `tick_capacity`. Do not reuse `get_historical_ticks` for this path.
+- Bounded empty exact local ndarray → `_handle_quote_ticks(..., [])` with the Nautilus six-argument contract and `request.id`. Provider `None` / materialization / structural failures → `MT5HistoricalDataError`. No defensive cap and no silent truncation; the whole window is fetched, then filtered by inclusive `time_msc`/`ts_event`. `time_msc` is required.
 - Legacy Interactive Brokers **`req_historical_ticks`** / `cancel_historical_data` paths are removed from this adapter; do not reintroduce them.
 - RPyC payloads may be numpy structured tuples — parse by field name / index, not only `getattr`.
-- When `RequestQuoteTicks.limit > 0` and `start is None`, honor **`limit`** (do not always substitute `tick_capacity`). Use `tick_capacity` only when `limit=0`.
+- When `RequestQuoteTicks.limit > 0` and `start is None`, honor **`limit`** (do not always substitute `tick_capacity`). Use `tick_capacity` only when `limit=0` on the legacy path. Legacy empty results still warn and return without calling `_handle_quote_ticks`.
 - Homologation: **TC-HOM-D21** (`closed_market_suite.py`, `run_wave4_homologation.py`, `run_open_market.py`).
 
 ### 22. Execution reconciliation and modify fixes (Wave 4, 2026-06-28)
@@ -172,7 +174,8 @@ This file records only local decisions needed to implement `nt_mt5` consistently
 - Empty exact local ndarray → successful `DataResponse([])`; provider `None` /
   materialization / structural failures → `MT5HistoricalDataError` (no response).
 - Rows reuse live `route_wire_tick` / `wire_tick_to_trade_tick`; filter by inclusive
-  `ts_event`. Legacy count-based / QuoteTick fetch paths unchanged.
+  `ts_event`. Legacy count-based TradeTick fetch paths unchanged. Bounded QuoteTick
+  history is a separate helper (`get_historical_quote_ticks_range`); see §21.
 - Successful TradeTick responses use Nautilus 1.227 six-arg `_handle_trade_ticks`
   with `request.id`.
 - EXTERNAL_RPYC transports ticks as brine-safe `MT5_TICKS_V1` frames
@@ -184,14 +187,16 @@ This file records only local decisions needed to implement `nt_mt5` consistently
   `COPY_TICKS_TRADE` and prevents Bid/Ask-only updates from inventing trades.
 - Live quote emission must follow `TICK_FLAG_BID` / `TICK_FLAG_ASK` (aligned with
   `COPY_TICKS_INFO`); residual Bid/Ask on trade-only rows must not invent quotes.
-- Historical QuoteTick (`get_historical_ticks` / BID_ASK) uses `COPY_TICKS_INFO`
-  and the same live routing/conversion for QuoteTick emission. A05 TradeTick
-  bounded path remains separate (`COPY_TICKS_TRADE`).
+- Historical QuoteTick (`get_historical_ticks` / BID_ASK, and bounded
+  `get_historical_quote_ticks_range`) uses `COPY_TICKS_INFO` and the same live
+  routing/conversion for QuoteTick emission. A05 TradeTick bounded path remains
+  separate (`COPY_TICKS_TRADE`).
 - Full historical↔live stream parity on AMP ENQU26: **PASS** after the flags-based
   live routing fix (`homologation/run_a05_trade_tick_parity.py`).
 - **Historical `ts_init` = `ts_event`; live `ts_init` = receipt clock.** All
-  historical tick paths (`get_historical_ticks` QuoteTick/legacy TradeTick and A05
-  `get_historical_trade_ticks_range`) pass `ts_event` as `ts_init` to the shared
+  historical tick paths (`get_historical_ticks` QuoteTick/legacy TradeTick, A05
+  `get_historical_trade_ticks_range`, and bounded
+  `get_historical_quote_ticks_range`) pass `ts_event` as `ts_init` to the shared
   converter; the live feed (`_handle_feed_ticks`) and legacy poll keep the clock.
   Supersedes "Resolution H" in `docs/specs/x02`/`x03` §9 and `x01` §16, which copied
   the live batch clock into history. Reason: Nautilus `DataEngine` bounds request
